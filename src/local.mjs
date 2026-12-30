@@ -1,7 +1,8 @@
+import { registry, usbDiscovery } from './usb.mjs'
+import { posixSerial } from './serial.mjs'
 import { runFile, profiles, secret, guard, fail, quote, save, redact } from './common.mjs'
 import { exec, device } from './ssh.mjs'
 import net from 'node:net'
-import os from 'node:os'
 import dns from 'node:dns/promises'
 import fs from 'node:fs/promises'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -17,9 +18,12 @@ async function native(cmd, args, timeout = 1500) {
 }
 const powershell = (script) =>
   native('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], 5000)
-export function portInfo(value) {
+export function portInfo(value, chips, platform = process.platform) {
+  const win = platform === 'win32',
+    mac = platform === 'darwin'
   const port = win ? value.match(/\bCOM\d+\b/i)?.[0] : '/dev/' + value
-  if (!port || (!win && !(mac ? /^cu\.(usb|SLAB|wch)/i : /^tty(USB|ACM)\d+$/).test(value))) return []
+  if (!port || (!win && !(mac ? /^cu\.(usb|SLAB|wch)/i : /^tty(USB|ACM)\d+$/).test(value)))
+    return []
   const chip = /ch34|wch/i.test(value)
     ? 'CH340'
     : /cp210|slab/i.test(value)
@@ -27,9 +31,10 @@ export function portInfo(value) {
       : /ftdi|usbserial/i.test(value)
         ? 'FTDI'
         : null
-  return [{ port, chip_hint: chip }]
+  return [{ port, chip_hint: chips?.get(port) ?? chip }]
 }
 async function ports() {
+  const chips = mac ? (await registry()).serial : undefined
   return (
     win
       ? (
@@ -38,11 +43,11 @@ async function ports() {
           )
         ).split(/\r?\n/)
       : await fs.readdir('/dev')
-  ).flatMap(portInfo)
+  ).flatMap((value) => portInfo(value, chips))
 }
-export function probe22(host, timeout = 700, port = 22) {
+export function probe22(host, timeout = 700, port = 22, localAddress) {
   return new Promise((resolve) => {
-    const s = net.createConnection({ host, port })
+    const s = net.createConnection({ host, port, localAddress })
     const timer = setTimeout(() => done(false), timeout)
     function done(open) {
       clearTimeout(timer)
@@ -68,13 +73,18 @@ export function subnetHosts(cidr) {
     fail('ERR_ARGUMENT', 'Use an authorized private IPv4 /24 to /32 subnet')
   const count = 2 ** (32 - Number(bits)),
     start = Math.floor(octets[3] / count) * count
-  return Array.from({ length: count }, (_, i) => [...octets.slice(0, 3), start + i].join('.')).slice(
-    count > 2 ? 1 : 0,
-    count > 2 ? -1 : undefined,
-  )
+  return Array.from({ length: count }, (_, i) =>
+    [...octets.slice(0, 3), start + i].join('.'),
+  ).slice(count > 2 ? 1 : 0, count > 2 ? -1 : undefined)
 }
 async function mdns(timeout) {
-  const names = new Set(['rdk.local', 'rdkx5.local', 'rdkx3.local', 'rdks100.local', 'rdks600.local'])
+  const names = new Set([
+    'rdk.local',
+    'rdkx5.local',
+    'rdkx3.local',
+    'rdks100.local',
+    'rdks600.local',
+  ])
   const listing = mac
     ? await native('dns-sd', ['-Z', '_ssh._tcp', 'local.'], timeout)
     : win
@@ -110,28 +120,7 @@ export async function discover(
   }
   if (channels.includes('serial')) result.serial = await ports()
   if (channels.includes('usb')) {
-    const desc = win
-      ? await powershell('Get-NetAdapter | Select-Object Name,InterfaceDescription | Out-String')
-      : mac
-        ? await native('networksetup', ['-listallhardwareports'])
-        : await native('ip', ['-brief', 'link'])
-    const names = Object.keys(os.networkInterfaces())
-    const hints = desc
-      .split(/\r?\n/)
-      .filter((l) => /rndis|cdc[-_ ]?(ecm|ether)|usb.*(lan|ether)|\busb\d/i.test(l))
-    if (!mac && !win)
-      for (const n of names) {
-        if (/usb/.test(await fs.realpath('/sys/class/net/' + n).catch(() => ''))) hints.push(n)
-      }
-    // Vendor USB link defaults, independent of user profiles.
-    const probes = await Promise.all(
-      [128, 1].map((n) => probe22([192, 168, n, 10].join('.'), timeout_ms)),
-    )
-    result.usb = {
-      interfaces: hints,
-      probes,
-      code: hints.length || probes.some((p) => p.open) ? undefined : 'ERR_DRIVER_MISSING',
-    }
+    result.usb = await usbDiscovery(timeout_ms, native, powershell, probe22)
   }
   if (channels.includes('wifi')) {
     result.mdns = await mdns(timeout_ms)
@@ -151,56 +140,37 @@ export async function discover(
   }
   return result
 }
-async function serialIO(port, baud, payload, duration) {
-  if (win) {
-    const script =
-      "$ErrorActionPreference='Stop';$p=New-Object System.IO.Ports.SerialPort('" +
-      port +
-      "'," +
-      baud +
-      ');try{$p.Open();$s=[Console]::In.ReadToEnd();if($s){$p.Write($s)};Start-Sleep -Milliseconds ' +
-      duration +
-      ';[Console]::Write($p.ReadExisting())}finally{$p.Close()}'
-    return new Promise((resolve, reject) => {
-      const p = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
-        timeout: duration + 4000,
-      })
-      let text = ''
-      p.stdout.on('data', (c) => (text += c))
-      p.on('error', reject).on('close', (code) => (code ? reject(Error()) : resolve(text)))
-      p.stdin.on('error', reject)
-      p.stdin.end(payload)
+export async function serialIO(port, baud, payload, duration, raw = false) {
+  const script =
+    "$ErrorActionPreference='Stop';$p=New-Object System.IO.Ports.SerialPort('" +
+    port +
+    "'," +
+    baud +
+    ');try{$p.Open();$s=[Console]::In.ReadToEnd();if($s){$p.DiscardInBuffer();$p.Write($s)};Start-Sleep -Milliseconds ' +
+    duration +
+    ';[Console]::Write($p.ReadExisting())}finally{$p.Close()}'
+  return new Promise((resolve, reject) => {
+    const p = win
+      ? spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
+          timeout: duration + 4000,
+        })
+      : spawn('python3', ['-I', '-c', posixSerial, port, String(baud), String(duration)], {
+          timeout: duration + 4000,
+        })
+    let data = Buffer.alloc(0)
+    p.stdout.on('data', (chunk) => {
+      data = Buffer.concat([data, chunk]).subarray(-1048576)
     })
-  }
-  const flags = fs.constants
-  const h = await fs.open(port, flags.O_NOCTTY | flags.O_NONBLOCK | flags.O_RDWR | flags.O_NOFOLLOW)
-  try {
-    if (!(await h.stat()).isCharacterDevice()) throw Error()
-    await runFile(
-      'stty',
-      [mac ? '-f' : '-F', port, String(baud), 'raw', '-echo', 'cs8', '-cstopb', '-parenb'],
-      { timeout: 2000 },
+    p.stderr.resume()
+    p.on('error', reject).on('close', (code) =>
+      code === 0 ? resolve(raw ? data : data.toString()) : reject(Error()),
     )
-    if (payload) await h.writeFile(payload)
-    const end = Date.now() + duration,
-      buf = Buffer.alloc(8192)
-    let result = ''
-    while (Date.now() < end) {
-      try {
-        const n = (await h.read(buf, 0, buf.length, null)).bytesRead
-        result = (result + buf.toString('utf8', 0, n)).slice(-1048576)
-      } catch (e) {
-        if (e.code !== 'EAGAIN') throw e
-      }
-      await sleep(20)
-    }
-    return result
-  } finally {
-    await h.close()
-  }
+    p.stdin.on('error', reject)
+    p.stdin.end(payload)
+  })
 }
 export async function serial(
-  { port, baudrate = 115200, command, capture_ms = 3000, timeout_ms = 8000, expect_login },
+  { port, baudrate = 115200, command, capture_ms = 3000, timeout_ms = 8000, expect_login, wake },
   io = serialIO,
   available = ports,
 ) {
@@ -210,16 +180,28 @@ export async function serial(
   }
   try {
     if (!(await available()).some((p) => p.port === port)) throw Error()
-    const output = await io(
+    const received = await io(
       port,
       baudrate,
-      command ? command + '\r' : '',
+      command ? command + '\r' : wake === true && command === undefined ? '\r' : '',
       Math.min(capture_ms, timeout_ms),
+      true,
     )
-    const login_prompt = /login:\s*$/im.test(output)
+    const output = received.toString()
+    const login_prompt = /(?:\blogin:|登录[：:])\s*$/i.test(output)
+    const password_prompt = /(?:\bpassword:|密码[：:])\s*$/i.test(output)
     return {
       output: redact(output),
+      received_bytes: Buffer.byteLength(received),
       login_prompt,
+      password_prompt,
+      prompt_type: login_prompt
+        ? 'login'
+        : password_prompt
+          ? 'password'
+          : /[$#>]\s*$/.test(output)
+            ? 'shell'
+            : 'none',
       expected_login_missing: !!expect_login && !login_prompt,
     }
   } catch {
@@ -244,7 +226,8 @@ export async function wifi({ channel, device_id, scan_only, ssid, password_env, 
       fail('ERR_SERIAL_OPEN_FAILED', 'Unknown serial port')
     // Disable terminal echo before transmitting sensitive input. Fail closed without acknowledgement.
     const ready = await serialIO(device_id, 115200, 'stty -echo && echo RDK_""READY\r', 700)
-    if (!/^RDK_READY\r?$/m.test(ready)) fail('ERR_SERIAL_OPEN_FAILED', 'Console did not disable echo')
+    if (!/^RDK_READY\r?$/m.test(ready))
+      fail('ERR_SERIAL_OPEN_FAILED', 'Console did not disable echo')
     try {
       result = await serialIO(
         device_id,

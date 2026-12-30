@@ -41,8 +41,8 @@ stdio 客户端配置示例，按客户端工作目录调整文件位置。
 
 |工具|用途与关键参数|
 |---|---|
-|rdk_discover_devices|serial、usb、wifi、profiles 四通道，可选 timeout_ms 和已获授权的私网 IPv4 /24 至 /32 subnet。默认探测标准 USB 网络地址。|
-|rdk_serial_exec|port、baudrate、command、capture_ms、timeout_ms、expect_login。省略命令读取启动日志，默认 115200 波特、采集 3 秒。|
+|rdk_discover_devices|serial、usb、wifi、profiles 四通道，可选 timeout_ms 和已获授权的私网 IPv4 /24 至 /32 subnet。仅在识别出的活动 USB 直连网卡上探测，IPv4 目标须有同接口路由。IPv6 链路本地地址须保留 %接口 作用域。|
+|rdk_serial_exec|port、baudrate、command、wake、capture_ms、timeout_ms、expect_login。默认只读并保留启动日志。确认空闲且不在引导或密码提示时可省略 command 并传 wake:true 发送单个回车。中英文末尾提示分别返回 login_prompt、password_prompt。，默认 115200 波特、采集 3 秒。|
 |rdk_wifi_configure|device_id、channel、scan_only 或 ssid 加 password_env / password_ref。串口模式使用已登录的端口路径作为 device_id，引用可写 env:变量名。|
 |rdk_flash_list_targets|只返回能识别的外置介质。|
 |rdk_flash_write_image|原始镜像 image_url_or_path、sha256、target_disk，两阶段确认。dry_run 也需要确认，默认 eject。详见 [安全规则](SECURITY.md)。|
@@ -74,8 +74,8 @@ node dist/rdk-hardware-mcp.mjs --knowledge search_docs '{"query":"RDK X5 BPU","l
 
 |开发机|本机适配|验证范围|
 |---|---|---|
-|macOS arm64|diskutil、ioreg、stty、dns-sd|真实 MCP、六板 SSH/SFTP/转发与 BPU，磁盘只读枚举和根盘拒绝|
-|Linux x64 / arm64|lsblk、findmnt、stty、avahi-browse、eject|磁盘筛选模拟，开发机未实测|
+|macOS arm64|diskutil、ioreg、python3、networksetup、ndp、ping6、dns-sd|真实 MCP、六板 SSH/SFTP/转发与 BPU，磁盘只读枚举和根盘拒绝|
+|Linux x64 / arm64|lsblk、findmnt、python3、ip、ping、avahi-browse、eject|磁盘筛选模拟，开发机未实测|
 |Windows x64|PowerShell、Get-Disk、SerialPort、Get-NetAdapter|磁盘筛选模拟，开发机未实测|
 
 ```sh
@@ -90,6 +90,7 @@ npm run build
 
 ## 故障定位
 
+- ERR_USB_SUBNET_MISMATCH 仅说明 IPv4 网段不符。优先检查 probes 中已连通的 IPv6 条目。suggestions 只展示静态地址示例，核对板端网段、地址冲突与网络授权后再决定是否手动应用。
 - ERR_DRIVER_MISSING 或 ERR_SERIAL_OPEN_FAILED 时检查线缆、USB 网络驱动、串口占用和系统权限。
 - ERR_SSH_AUTH_FAILED 时核对用户名、环境引用、密钥和主机指纹。ERR_SSH_UNREACHABLE 时检查目标和端口。
 - ERR_PORT_BUSY 时换本机端口，或允许自动顺延。

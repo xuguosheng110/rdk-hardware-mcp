@@ -27,7 +27,7 @@ export const tools = [
   ),
   tool(
     'serial_exec',
-    'Read console or send one command. Use a discovered serial device.',
+    'Read console or send one command. Only set wake to send a single CR on an idle console without a command. Use a discovered serial device.',
     {
       port: string,
       baudrate: def(int(50, 4000000), 115200),
@@ -35,6 +35,7 @@ export const tools = [
       capture_ms: def(int(1, 120000), 3000),
       timeout_ms: def(timeout_ms, 8000),
       expect_login: bool,
+      wake: bool,
     },
     ['port'],
   ),
@@ -124,9 +125,12 @@ export const tools = [
     },
     ['device_id', 'action'],
   ),
-  tool('device_metrics', 'Read board, CPU, memory, BPU, storage and thermal samples.', { device_id }, [
-    'device_id',
-  ]),
+  tool(
+    'device_metrics',
+    'Read board, CPU, memory, BPU, storage and thermal samples.',
+    { device_id },
+    ['device_id'],
+  ),
   tool(
     'first_run',
     'Check the board and run BPU detection. Auto tries a camera before offline sample. Stop preview using job_id and local_port.',
