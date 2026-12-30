@@ -180,3 +180,38 @@ test('serial counters precede utf8 replacement and preserve noise', async () => 
   assert.equal(r.received_bytes, 3)
   assert.equal(r.output, '\ufffd\r\n')
 })
+import { posixSerial } from '../src/serial.mjs'
+import { spawnSync } from 'node:child_process'
+test(
+  'Darwin uses ABI-sized IOSSIOSPEED and the open fd, without touching hardware',
+  { skip: process.platform === 'win32' },
+  () => {
+    const harness = String.raw`
+import sys, os, fcntl, termios, stat, struct, types
+from unittest.mock import patch
+src=sys.stdin.read()
+for width, request, fmt in [(8,0x80085402,'=Q'),(4,0x80045402,'=I')]:
+    for rate in [1500000,921600,115200]:
+        orig=struct.calcsize
+        events=[]
+        with patch.object(sys,'platform','darwin'), patch.object(sys,'argv',['test','fake',str(rate),'0']), \
+             patch.object(struct,'calcsize',lambda s: width if s=='P' else orig(s)), \
+             patch.object(os,'open',return_value=42) as op,patch.object(os,'close') as close, \
+             patch.object(os,'fstat',return_value=types.SimpleNamespace(st_mode=stat.S_IFCHR)), \
+             patch.object(fcntl,'flock'),patch.object(termios,'tcgetattr',return_value=[0]*6+[[0]*64]), \
+             patch.object(termios,'tcsetattr',side_effect=lambda fd,when,a: events.append((fd,a[5]))), \
+             patch.object(fcntl,'ioctl',side_effect=lambda *args: events.append(args)),patch.object(os,'write') as write:
+            exec(src,{})
+            op.assert_called_once()
+            close.assert_called_once_with(42)
+            write.assert_not_called()
+            if rate==1500000:
+                assert events==[(42,9600),(42,request,struct.pack(fmt,rate))],events
+                assert len(events[-1][2])==width
+            else:
+                assert events==[(42,rate)],events
+`
+    const r = spawnSync('python3', ['-I', '-c', harness], { input: posixSerial, encoding: 'utf8' })
+    assert.equal(r.status, 0, r.stderr)
+  },
+)

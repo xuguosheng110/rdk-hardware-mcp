@@ -26428,7 +26428,11 @@ try:
     attrs[6][t.VMIN], attrs[6][t.VTIME] = 1, 0
     t.tcsetattr(fd, t.TCSANOW, attrs)
     if custom:
-        fcntl.ioctl(fd, 0x80045402, struct.pack('=I', baud))
+        # Darwin speed_t is unsigned long. The request encodes its ABI size.
+        if struct.calcsize('P') == 8:
+            fcntl.ioctl(fd, 0x80085402, struct.pack('=Q', baud))
+        else:
+            fcntl.ioctl(fd, 0x80045402, struct.pack('=I', baud))
     if payload:
         # Allow USB line settings and queued adapter traffic to settle.
         time.sleep(0.25)
