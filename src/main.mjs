@@ -69,7 +69,7 @@ export async function rpc(message) {
           ? params.protocolVersion
           : versions[0],
         capabilities: { tools: { listChanged: false } },
-        serverInfo: { name: 'rdk-hardware-mcp', version: '1.0.0' },
+        serverInfo: { name: 'rdk-hardware-mcp', version: '1.0.1' },
       }
       break
     case 'ping':

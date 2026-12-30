@@ -47,7 +47,7 @@ export function linuxTargets(disks, root) {
       if (
         !/^\/dev\/(sd[a-z]+|mmcblk\d+)$/.test(d.path) ||
         d.type !== 'disk' ||
-        (![true, 1].includes(d.rm) && d.tran !== 'usb') ||
+        ![true, 1].includes(d.rm) ||
         ![false, 0].includes(d.ro) ||
         !d.serial?.trim() ||
         disks.filter((x) => x.serial === d.serial).length !== 1
@@ -85,7 +85,10 @@ export function winTargets(disks) {
         disks.filter((x) => x.UniqueId === d.UniqueId).length === 1,
     )
     .map((d) =>
-      summary('\\\\.\\PhysicalDrive' + d.Number, d.FriendlyName, d.Size, [d.UniqueId, d.SerialNumber]),
+      summary('\\\\.\\PhysicalDrive' + d.Number, d.FriendlyName, d.Size, [
+        d.UniqueId,
+        d.SerialNumber,
+      ]),
     )
     .filter(Boolean)
 }

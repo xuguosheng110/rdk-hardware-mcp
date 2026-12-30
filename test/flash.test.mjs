@@ -125,7 +125,9 @@ async function challenge(write, args = input) {
 }
 test('unknown/system target is blocked before issuing a challenge', async (t) => {
   const { write } = await fixture(t)
-  await assert.rejects(write({ ...input, target_disk: 'system' }), { code: 'ERR_SYSTEM_DISK_BLOCKED' })
+  await assert.rejects(write({ ...input, target_disk: 'system' }), {
+    code: 'ERR_SYSTEM_DISK_BLOCKED',
+  })
 })
 test('two-phase dry run verifies bytes and cannot replay or authorize a real write', async (t) => {
   const { write } = await fixture(t)
@@ -174,4 +176,8 @@ test('HTTPS resumes a partial file, verifies cache on reuse and detects corrupti
     image(url, sha256, dir, async () => new Response('corrupt')),
     { code: 'ERR_SHA256' },
   )
+})
+test('USB transport alone cannot qualify a fixed disk or unknown medium', () => {
+  for (const rm of [false, 0, undefined])
+    assert.deepEqual(linuxTargets([root, { ...usb, rm }], '/dev/sda1'), [])
 })

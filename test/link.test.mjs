@@ -215,3 +215,37 @@ for width, request, fmt in [(8,0x80085402,'=Q'),(4,0x80045402,'=I')]:
     assert.equal(r.status, 0, r.stderr)
   },
 )
+test('baud hint requires corrupt nonempty bytes without a prompt and never resends', async () => {
+  for (const [bytes, hint] of [
+    [Buffer.from([255]), true],
+    ['��x', true],
+    ['中文正常', false],
+    ['', false],
+    ['��� login:', false],
+    ['���密码：', false],
+    ['���#', false],
+    ['中文偶发�不提示', false],
+  ]) {
+    const result = await run({}, bytes)
+    assert.equal(!!result.baudrate_hint, hint)
+    if (hint) assert.match(result.baudrate_hint, /115200.*921600/)
+  }
+})
+test('serial errors retain their API code and distinguish actionable causes', async () => {
+  for (const code of ['EACCES', 'EBUSY', 'ENOENT']) {
+    await assert.rejects(
+      serial(
+        { port },
+        async () => {
+          throw Object.assign(Error(), { code })
+        },
+        async () => [{ port }],
+      ),
+      (e) =>
+        e.code === 'ERR_SERIAL_OPEN_FAILED' &&
+        e.details.reason === code &&
+        e.message.includes(code),
+    )
+  }
+  await assert.rejects(serialIO('/dev/rdk-nonexistent', 115200, '', 1), { code: 'ENOENT' })
+})

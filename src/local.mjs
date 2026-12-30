@@ -1,23 +1,13 @@
-import { registry, usbDiscovery } from './usb.mjs'
+import { registry, usbDiscovery, linuxPorts, permissions, dialout } from './usb.mjs'
 import { posixSerial } from './serial.mjs'
-import { runFile, profiles, secret, guard, fail, quote, save, redact } from './common.mjs'
+import { profiles, secret, guard, fail, quote, save, redact } from './common.mjs'
 import { exec, device } from './ssh.mjs'
 import net from 'node:net'
-import dns from 'node:dns/promises'
+import { budget, mdns } from './discovery.mjs'
 import fs from 'node:fs/promises'
-import { setTimeout as sleep } from 'node:timers/promises'
 import { spawn } from 'node:child_process'
 const win = process.platform === 'win32',
   mac = process.platform === 'darwin'
-async function native(cmd, args, timeout = 1500) {
-  try {
-    return (await runFile(cmd, args, { timeout })).stdout
-  } catch (e) {
-    return e.stdout || ''
-  }
-}
-const powershell = (script) =>
-  native('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], 5000)
 export function portInfo(value, chips, platform = process.platform) {
   const win = platform === 'win32',
     mac = platform === 'darwin'
@@ -33,9 +23,10 @@ export function portInfo(value, chips, platform = process.platform) {
         : null
   return [{ port, chip_hint: chips?.get(port) ?? chip }]
 }
-async function ports() {
-  const chips = mac ? (await registry()).serial : undefined
-  return (
+async function ports({ native, ps: powershell } = budget(1500)) {
+  if (process.platform === 'linux') return linuxPorts()
+  const chips = mac ? (await registry(native)).serial : undefined
+  const rows = (
     win
       ? (
           await powershell(
@@ -44,6 +35,12 @@ async function ports() {
         ).split(/\r?\n/)
       : await fs.readdir('/dev')
   ).flatMap((value) => portInfo(value, chips))
+  return Promise.all(
+    rows.map(async (row) => ({
+      ...row,
+      accessible: await permissions(win ? '\\\\.\\' + row.port : row.port),
+    })),
+  )
 }
 export function probe22(host, timeout = 700, port = 22, localAddress) {
   return new Promise((resolve) => {
@@ -77,53 +74,38 @@ export function subnetHosts(cidr) {
     [...octets.slice(0, 3), start + i].join('.'),
   ).slice(count > 2 ? 1 : 0, count > 2 ? -1 : undefined)
 }
-async function mdns(timeout) {
-  const names = new Set([
-    'rdk.local',
-    'rdkx5.local',
-    'rdkx3.local',
-    'rdks100.local',
-    'rdks600.local',
-  ])
-  const listing = mac
-    ? await native('dns-sd', ['-Z', '_ssh._tcp', 'local.'], timeout)
-    : win
-      ? await powershell(
-          'Resolve-DnsName -Name _ssh._tcp.local -Type PTR -ErrorAction SilentlyContinue | Select-Object -ExpandProperty NameHost',
-        )
-      : await native('avahi-browse', ['-rtp', '_ssh._tcp'], timeout)
-  for (const name of listing.match(/[\w-]+\.local\b/gi) || []) names.add(name)
-  const hits = await Promise.all(
-    [...names].map(async (name) => {
-      const addr = await Promise.race([
-        dns.lookup(name, { family: 4 }).catch(() => null),
-        sleep(timeout, null, { ref: false }),
-      ])
-      if (addr) return { name, host: addr.address }
-    }),
-  )
-  return hits.filter(Boolean)
-}
 export async function discover(
   { channels = ['profiles', 'serial', 'usb', 'wifi'], subnet, timeout_ms = 1200 },
   context = {},
 ) {
-  const result = {}
+  const result = {},
+    tasks = [],
+    tools = budget(timeout_ms)
+  const probe = async (host, timeout, port = 22, localAddress) => {
+    const ip = net.isIP(host) ? host : await tools.resolve4(host)
+    const ms = Math.min(timeout, tools.remaining())
+    if (!ip || !ms) return { host, port, open: false }
+    return { ...(await probe22(ip, ms, port, localAddress)), host }
+  }
   if (channels.includes('profiles')) {
     const saved = context.profiles ?? profiles()
-    result.profiles = await Promise.all(
-      saved.map(async (p) => ({
-        alias: p.alias,
-        ...(await probe22(p.lan_ip || p.host, timeout_ms, p.port ?? 22)),
-      })),
+    tasks.push(
+      Promise.all(
+        saved.map(async (p) => ({
+          alias: p.alias,
+          ...(await probe(p.lan_ip || p.host, timeout_ms, p.port ?? 22)),
+        })),
+      ).then((rows) => (result.profiles = rows)),
     )
   }
-  if (channels.includes('serial')) result.serial = await ports()
-  if (channels.includes('usb')) {
-    result.usb = await usbDiscovery(timeout_ms, native, powershell, probe22)
-  }
+  if (channels.includes('serial')) tasks.push(ports(tools).then((rows) => (result.serial = rows)))
+  if (channels.includes('usb'))
+    tasks.push(
+      usbDiscovery(timeout_ms, tools.native, tools.ps, probe).then((rows) => (result.usb = rows)),
+    )
+  if (channels.includes('wifi')) tasks.push(mdns(tools).then((rows) => (result.mdns = rows)))
+  await Promise.all(tasks)
   if (channels.includes('wifi')) {
-    result.mdns = await mdns(timeout_ms)
     if (subnet) {
       const queue = subnetHosts(subnet),
         found = []
@@ -161,9 +143,14 @@ export async function serialIO(port, baud, payload, duration, raw = false) {
     p.stdout.on('data', (chunk) => {
       data = Buffer.concat([data, chunk]).subarray(-1048576)
     })
-    p.stderr.resume()
+    let reason
+    p.stderr.setEncoding('utf8').on('data', (chunk) => {
+      reason = chunk.match(/RDK_ERROR=(EACCES|EBUSY|ENOENT)/)?.[1] ?? reason
+    })
     p.on('error', reject).on('close', (code) =>
-      code === 0 ? resolve(raw ? data : data.toString()) : reject(Error()),
+      code === 0
+        ? resolve(raw ? data : data.toString())
+        : reject(Object.assign(Error(), { code: reason })),
     )
     p.stdin.on('error', reject)
     p.stdin.end(payload)
@@ -179,7 +166,8 @@ export async function serial(
     if (/[\r\n]/.test(command)) fail('ERR_ARGUMENT', 'Single line only')
   }
   try {
-    if (!(await available()).some((p) => p.port === port)) throw Error()
+    const entry = (await available()).find((p) => p.port === port)
+    if (!entry) throw Object.assign(Error(), { code: 'ENOENT' })
     const received = await io(
       port,
       baudrate,
@@ -190,7 +178,7 @@ export async function serial(
     const output = received.toString()
     const login_prompt = /(?:\blogin:|登录[：:])\s*$/i.test(output)
     const password_prompt = /(?:\bpassword:|密码[：:])\s*$/i.test(output)
-    return {
+    const result = {
       output: redact(output),
       received_bytes: Buffer.byteLength(received),
       login_prompt,
@@ -204,7 +192,25 @@ export async function serial(
             : 'none',
       expected_login_missing: !!expect_login && !login_prompt,
     }
-  } catch {
+    if (
+      result.received_bytes > 0 &&
+      result.prompt_type === 'none' &&
+      (output.match(/\uFFFD/g)?.length ?? 0) / Array.from(output).length >= 0.3
+    )
+      result.baudrate_hint =
+        'Check baud rate: X5 typically 115200, X3/S100/S600 typically 921600. Verify idle state before switching. Listen passively first. Never replay commands, passwords or repeated CR.'
+    return result
+  } catch (e) {
+    const fixes = {
+      EACCES:
+        process.platform === 'linux'
+          ? dialout
+          : 'Check read/write permissions for the current user.',
+      EBUSY: 'Close the owning serial terminal after confirming it is idle, then rediscover.',
+      ENOENT: 'Check the cable and driver, then rediscover the port.',
+    }
+    if (Object.hasOwn(fixes, e.code))
+      fail('ERR_SERIAL_OPEN_FAILED', e.code + ': ' + fixes[e.code], { reason: e.code })
     fail('ERR_SERIAL_OPEN_FAILED', 'Check device and serial permissions')
   }
 }

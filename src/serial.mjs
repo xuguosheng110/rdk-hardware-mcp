@@ -1,7 +1,14 @@
 // Keep the port open across configuration, optional transmit and capture.
 // Pass payloads on stdin, never in process arguments.
 export const posixSerial = String.raw`
+import errno
+def error(kind, value, tb):
+    code = getattr(value,'errno',None)
+    if code in (errno.EAGAIN,errno.EWOULDBLOCK): code=errno.EBUSY
+    print('RDK_ERROR='+errno.errorcode.get(code,'OTHER'), file=sys.stderr)
+
 import fcntl, os, select, stat, struct, sys, termios as t, time
+sys.excepthook=error
 port, rate, duration = sys.argv[1:]
 baud = int(rate)
 payload = sys.stdin.buffer.read()

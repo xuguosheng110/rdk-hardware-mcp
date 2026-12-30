@@ -1,4 +1,5 @@
-import { runFile, quote } from './common.mjs'
+import { budget } from './discovery.mjs'
+import { quote } from './common.mjs'
 import os from 'node:os'
 import net from 'node:net'
 import fs from 'node:fs/promises'
@@ -31,7 +32,7 @@ export function macDevices(roots) {
   for (const root of roots) walk(root)
   return { serial, ethernet }
 }
-export async function registry() {
+export async function registry(native = budget(1500).native) {
   const script = `
 import json, plistlib, subprocess
 keys=('idVendor','idProduct','USB Vendor Name','USB Product Name','IOCalloutDevice','BSD Name')
@@ -42,12 +43,7 @@ data=subprocess.check_output(['/usr/sbin/ioreg','-a','-l','-r','-c','IOUSBHostDe
 print(json.dumps([extract(x) for x in plistlib.loads(data)]))
 `
   try {
-    return macDevices(
-      JSON.parse(
-        (await runFile('python3', ['-I', '-c', script], { timeout: 4500, maxBuffer: 4194304 }))
-          .stdout,
-      ),
-    )
+    return macDevices(JSON.parse(await native('python3', ['-I', '-c', script])))
   } catch {
     return macDevices([])
   }
@@ -70,16 +66,19 @@ export function macLinks(map, ports) {
   return links
 }
 const canonical = (s) => new URL('http://[' + s + ']/').hostname.slice(1, -1)
-export function neighbors(text, iface, own) {
+export function neighbors(text, iface, own, scoped = false) {
   const omit = new Set(own.map((x) => canonical(x.split('%')[0]))),
     out = new Set()
   for (const line of text.split(/\r?\n/)) {
-    const echo = line.match(/bytes from (\S+%[\w.-]+)[:,] /i)
+    const echo = line.match(/bytes from (\S+)[:,] /i)
     const [first, ...cols] = (echo ? echo[1] : line.trim()).split(/\s+/)
     const [ip, zone] = first.split('%')
     if (!net.isIPv6(ip) || !/^fe[89ab]/i.test(ip) || /incomplete|failed/i.test(line)) continue
     if (zone && zone !== iface) continue
-    const device = cols[0] === 'dev' ? cols[1] : cols[1] || zone
+    const device =
+      cols[0] === 'dev'
+        ? cols[1]
+        : zone || (scoped && (echo || cols[0] === 'lladdr') ? iface : cols[1])
     if (device !== iface) continue
     const addr = canonical(ip)
     if (!omit.has(addr)) out.add(addr + '%' + iface)
@@ -119,26 +118,77 @@ export function diagnose(interfaces, probes, platform = process.platform) {
   }
 }
 const read = async (file) => (await fs.readFile(file, 'utf8').catch(() => '')).trim()
-async function linuxLinks() {
-  const links = []
-  for (const device of await fs.readdir('/sys/class/net')) {
-    const root = '/sys/class/net/' + device
-    const real = await fs.realpath(root + '/device').catch(() => '')
-    if (!/\/usb\d+\//.test(real)) continue
-    const parent = path.dirname(real)
-    const vendor = await read(parent + '/manufacturer'),
-      product = await read(parent + '/product')
-    const driver = path.basename(await fs.realpath(root + '/device/driver').catch(() => ''))
-    const label = [vendor, product, driver, device].join(' ')
-    if (brand.test(label) || legacy.test(label))
-      links.push({
-        device,
-        name: product || device,
-        vendor,
-        product,
-        active: (await read(root + '/carrier')) === '1',
-        direct: brand.test(label) || /^usb\d+$/.test(device),
-      })
+async function ancestor(start) {
+  let dir = await fs.realpath(start + '/device').catch(() => null)
+  while (dir && dir !== path.dirname(dir)) {
+    const [vid, pid] = await Promise.all(['idVendor', 'idProduct'].map((k) => read(dir + '/' + k)))
+    if ([vid, pid].every((v) => /^[a-f\d]{4}$/i.test(v)))
+      return {
+        vid: parseInt(vid, 16),
+        pid: parseInt(pid, 16),
+        vendor: await read(dir + '/manufacturer'),
+        product: await read(dir + '/product'),
+      }
+    dir = path.dirname(dir)
+  }
+}
+export const dialout =
+  'Check the device group. For dialout run sudo usermod -aG dialout "$(id -un)", then log out and log in again or reconnect SSH and restart the client.'
+export async function permissions(port) {
+  return fs.access(port, fs.constants.R_OK | fs.constants.W_OK).then(
+    () => true,
+    () => false,
+  )
+}
+export async function linuxPorts(root = '') {
+  const dev = root + '/dev',
+    byId = dev + '/serial/by-id',
+    fallback = new Map()
+  for (const id of await fs.readdir(byId).catch(() => [])) {
+    const target = await fs.realpath(byId + '/' + id).catch(() => null)
+    const chip = /ch34|wch|1a86/i.test(id)
+      ? 'CH340'
+      : /ftdi|0403/i.test(id)
+        ? 'FTDI'
+        : /cp210|silicon.labs|10c4/i.test(id)
+          ? 'CP2102'
+          : /pl2303|prolific|067b/i.test(id)
+            ? 'PL2303'
+            : null
+    if (chip && target) fallback.set(target, chip)
+  }
+  const names = (await fs.readdir(dev)).filter((x) => /^tty(USB|ACM)\d+$/.test(x))
+  return Promise.all(
+    names.map(async (name) => {
+      const port = dev + '/' + name,
+        usb = await ancestor(root + '/sys/class/tty/' + name)
+      const accessible = await permissions(port)
+      const chip_hint =
+        chips.get(usb?.vid) ?? fallback.get(await fs.realpath(port).catch(() => null)) ?? null
+      return { port, chip_hint, accessible, ...(!accessible ? { permission_hint: dialout } : {}) }
+    }),
+  )
+}
+export async function linuxLinks(root = '') {
+  const base = root + '/sys/class/net',
+    links = []
+  for (const device of await fs.readdir(base).catch(() => [])) {
+    const dir = base + '/' + device,
+      usb = await ancestor(dir)
+    if (!usb) continue
+    const driver = path.basename(await fs.realpath(dir + '/device/driver').catch(() => ''))
+    if (
+      !(usb.vid === 0x0525 && usb.pid === 0xa4a2) &&
+      !brand.test([usb.vendor, usb.product, driver].join(' '))
+    )
+      continue
+    links.push({
+      ...usb,
+      device,
+      name: usb.product || device,
+      active: (await read(dir + '/carrier')) === '1',
+      direct: true,
+    })
   }
   return links
 }
@@ -166,7 +216,10 @@ export async function usbDiscovery(timeout, native, ps, probe) {
   const mac = process.platform === 'darwin',
     win = process.platform === 'win32'
   const links = mac
-    ? macLinks((await registry()).ethernet, await native('networksetup', ['-listallhardwareports']))
+    ? macLinks(
+        (await registry(native)).ethernet,
+        await native('networksetup', ['-listallhardwareports']),
+      )
     : win
       ? await winLinks(ps)
       : await linuxLinks()
@@ -217,7 +270,12 @@ export async function usbDiscovery(timeout, native, ps, probe) {
       if (mac)
         echo = await native('ping6', ['-n', '-c', '2', '-i', '2', '-I', device, 'ff02::1'], wait)
       else if (win) await native('ping.exe', ['-6', '-n', '1', 'ff02::1%' + device], wait)
-      else await native('ping', ['-6', '-c', '1', '-I', device, 'ff02::1'], wait)
+      else
+        echo = await native(
+          'ping',
+          ['-6', '-n', '-c', '2', '-i', '2', '-I', device, 'ff02::1%' + device],
+          wait,
+        )
       const listing = mac
         ? await native('ndp', ['-an'], wait)
         : win
@@ -227,7 +285,9 @@ export async function usbDiscovery(timeout, native, ps, probe) {
                 ' | Where-Object {$_.State -notmatch "Incomplete|Unreachable"} | ForEach-Object {$_.IPAddress + " dev " + $_.InterfaceIndex}',
             )
           : await native('ip', ['-6', 'neigh', 'show', 'dev', device], wait)
-      await Promise.all(neighbors(listing + '\n' + echo, device, own).map((host) => check(host, 6)))
+      await Promise.all(
+        neighbors(listing + '\n' + echo, device, own, !win && !mac).map((host) => check(host, 6)),
+      )
     }),
   )
   return diagnose(links, probes)

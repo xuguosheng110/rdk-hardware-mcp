@@ -49,7 +49,7 @@ export async function knowledge(send = fetch) {
   const info = await rpc('initialize', {
     protocolVersion: '2025-03-26',
     capabilities: {},
-    clientInfo: { name: 'rdk-hardware-mcp', version: '1.0.0' },
+    clientInfo: { name: 'rdk-hardware-mcp', version: '1.0.1' },
   })
   headers['mcp-protocol-version'] = info.protocolVersion
   await rpc('notifications/initialized', {}, true)
